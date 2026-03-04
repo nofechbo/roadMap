@@ -9,3 +9,11 @@ body,
   height: 100vh;
   width: 100%;
 }
+
+/* Make mapbox-gl-draw controls clickable when used with MapLibre */
+.maplibregl-ctrl-top-left .mapboxgl-ctrl,
+.maplibregl-ctrl-top-right .mapboxgl-ctrl,
+.maplibregl-ctrl-bottom-left .mapboxgl-ctrl,
+.maplibregl-ctrl-bottom-right .mapboxgl-ctrl {
+  pointer-events: auto;
+}

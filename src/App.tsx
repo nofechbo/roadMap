@@ -2,11 +2,14 @@ import { useEffect, useRef } from "react";
 import maplibregl from "maplibre-gl";
 
 export default function App() {
-  const mapContainerRef = useRef(null);
-  const mapRef = useRef(null);
+  const mapContainerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
 
   useEffect(() => {
     if (mapRef.current) return; // prevent re-init (React strict mode)
+
+    const container = mapContainerRef.current;
+    if (!container) return;
 
     maplibregl.setRTLTextPlugin(
       "https://unpkg.com/@mapbox/mapbox-gl-rtl-text@0.2.3/mapbox-gl-rtl-text.min.js",
@@ -14,7 +17,7 @@ export default function App() {
     );
     
     mapRef.current = new maplibregl.Map({
-      container: mapContainerRef.current,
+      container,
       style:
         "https://api.maptiler.com/maps/streets/style.json?key=" +
         import.meta.env.VITE_MAPTILER_KEY,

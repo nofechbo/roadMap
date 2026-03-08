@@ -1,19 +1,31 @@
 import { useEffect, useRef, useState } from "react";
-import maplibregl, { type IControl } from "maplibre-gl";
-import MapboxDraw from "maplibre-gl-draw";
-
-type FeatureCollection = GeoJSON.FeatureCollection<GeoJSON.Geometry>;
+import maplibregl from "maplibre-gl";
+import { LngLat, RoadType } from "./types";
+import { snapToRoad } from "./api/snapToRoad";
+import { valhallaRoute } from "./api/valhalla";
+import { decodePolyline6 } from "./api/polyline6Decoder";
 
 export default function App() {
-  const [drawData, setDrawData] = useState<FeatureCollection | null>(null);
-  const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<maplibregl.Map | null>(null);
-  const drawRef = useRef<MapboxDraw | null>(null);
   const [mapReady, setMapReady] = useState(false);
 
-  //create/remove the map
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
+  const startMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const endMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const startRef = useRef<LngLat | null>(null);
+
+  // Track whether the route source/layer have been added to the map.
+  // We add them once on load and reuse them for every subsequent route draw.
+  const routeAddedRef = useRef(false);
+
+  // Remember the road type from the snap so the route uses the same costing.
+  const lastRoadTypeRef = useRef<RoadType>("auto");
+
+
+  // Initialize the map once. The guard against mapRef.current handles React
+  // Strict Mode, which mounts components twice in development.
   useEffect(() => {
-    if (mapRef.current) return; // guard for React strict mode
+    if (mapRef.current) return;
 
     const container = mapContainerRef.current;
     if (!container) return;
@@ -47,100 +59,115 @@ export default function App() {
     };
   }, []);
 
-  //add/remove Draw
+  // Once the map is ready, register the click handler and add the route layer.
   useEffect(() => {
     if (!mapReady) return;
 
     const map = mapRef.current;
     if (!map) return;
 
-    if (drawRef.current) return; // avoid double-add
+    // Add a GeoJSON source + line layer for the route once.
+    // We update the source data on every new route rather than adding new layers.
+    if (!routeAddedRef.current) {
+      routeAddedRef.current = true;
 
-    const draw = new MapboxDraw({
-      displayControlsDefault: false,
-      controls: {
-        line_string: true,
-        trash: true,
-      },
-      styles: [
-        // active line (while drawing)
-        {
-          id: "gl-draw-line-active",
-          type: "line",
-          filter: ["all", ["==", "$type", "LineString"], ["==", "active", "true"]],
-          layout: { "line-cap": "round", "line-join": "round" },
-          paint: { "line-color": "#FF8C00", "line-width": 5 },
-        },
-        // completed/selected line
-        {
-          id: "gl-draw-line-inactive",
-          type: "line",
-          filter: ["all", ["==", "$type", "LineString"], ["==", "active", "false"]],
-          layout: { "line-cap": "round", "line-join": "round" },
-          paint: { "line-color": "#3B82F6", "line-width": 4 },
-        },
-        // vertex halos
-        {
-          id: "gl-draw-vertex-halo",
-          type: "circle",
-          filter: ["all", ["==", "meta", "vertex"], ["==", "$type", "Point"]],
-          paint: { "circle-radius": 6, "circle-color": "#fff" },
-        },
-        // vertex dots
-        {
-          id: "gl-draw-vertex",
-          type: "circle",
-          filter: ["all", ["==", "meta", "vertex"], ["==", "$type", "Point"]],
-          paint: { "circle-radius": 4, "circle-color": "#3B82F6" },
-        },
-        // midpoints (drag handles between vertices)
-        {
-          id: "gl-draw-midpoint",
-          type: "circle",
-          filter: ["all", ["==", "$type", "Point"], ["==", "meta", "midpoint"]],
-          paint: { "circle-radius": 3, "circle-color": "#3B82F6" },
-        },
-      ],
-    });
+      map.addSource("valhalla-route", {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
 
-    drawRef.current = draw;
-
-    map.addControl(draw as unknown as IControl, "top-left");
-    const saved = localStorage.getItem("drawData");
-    if (saved) {
-      const parsed = JSON.parse(saved) as FeatureCollection;
-      draw.set(parsed);
-      setDrawData(parsed);
+      map.addLayer({
+        id: "valhalla-route-line",
+        type: "line",
+        source: "valhalla-route",
+        paint: {
+          "line-width": 5,
+          "line-opacity": 0.9,
+        },
+      });
     }
 
-    const updateGeojson = () => {
-      const d = drawRef.current;
-      if (!d) return;
+    const onClick = async (e: maplibregl.MapMouseEvent) => {
+      const clickedPoint: LngLat = [e.lngLat.lng, e.lngLat.lat];
 
-      const data = d.getAll() as FeatureCollection;
-      setDrawData(data);
-      console.log("Draw GeoJSON:", data);
-      localStorage.setItem("drawData", JSON.stringify(data));
+      // Step 1: snap the click to the nearest road via Valhalla /locate.
+      let result;
+      try {
+        result = await snapToRoad(clickedPoint);
+      } catch (e) {
+        console.error("snap threw:", e);
+        return;
+      }
+      if (!result.ok) {
+        console.log("snap failed:", result.reason);
+        return;
+      }
+
+      const lngLat = result.snapped;
+      lastRoadTypeRef.current = result.roadType;
+
+      // First click: store as the start point and place a green marker.
+      if (!startRef.current) {
+        startRef.current = lngLat;
+
+        if (startMarkerRef.current) startMarkerRef.current.remove();
+        startMarkerRef.current = new maplibregl.Marker({ color: "green" })
+          .setLngLat(lngLat)
+          .addTo(map);
+
+        // Clear any previous end marker from a prior route.
+        if (endMarkerRef.current) {
+          endMarkerRef.current.remove();
+          endMarkerRef.current = null;
+        }
+
+        return;
+      }
+
+      // Second click: place a red end marker and draw the route.
+      if (endMarkerRef.current) endMarkerRef.current.remove();
+      endMarkerRef.current = new maplibregl.Marker({ color: "red" })
+        .setLngLat(lngLat)
+        .addTo(map);
+
+      const a = startRef.current;
+      const b = lngLat;
+      const roadType = lastRoadTypeRef.current;
+
+      // Step 2: fetch the route between the two snapped points via Valhalla /route.
+      const route = await valhallaRoute(a, b, roadType);
+      if (!route) {
+        console.error("route failed");
+        startRef.current = null;
+        return;
+      }
+
+      // Step 3: decode the Polyline6 shape into [lng, lat] pairs and render it.
+      // In the real system, `coords` is what you'd store in the DB as a GeoJSON LineString.
+      const coords = decodePolyline6(route.shape);
+
+      const fc: GeoJSON.FeatureCollection = {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: {},
+            geometry: { type: "LineString", coordinates: coords },
+          },
+        ],
+      };
+
+      const src = map.getSource("valhalla-route") as maplibregl.GeoJSONSource;
+      src.setData(fc);
+
+      // Reset so the next click starts a new route pair.
+      startRef.current = null;
     };
 
-    const onCreate = () => updateGeojson();
-    const onUpdate = () => updateGeojson();
-    const onDelete = () => updateGeojson();
-
-    map.on("draw.create", onCreate);
-    map.on("draw.update", onUpdate);
-    map.on("draw.delete", onDelete);
+    map.on("click", onClick);
 
     return () => {
-      map.off("draw.create", onCreate);
-      map.off("draw.update", onUpdate);
-      map.off("draw.delete", onDelete);
-
-      const d = drawRef.current;
-      if (d) {
-        map.removeControl(d as unknown as IControl);
-      }
-      drawRef.current = null;
+      map.off("click", onClick);
     };
   }, [mapReady]);
 

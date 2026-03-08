@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/quota.ts","./src/types.ts","./src/vite-env.d.ts","./src/api/polyline6decoder.ts","./src/api/snaptoroad.ts","./src/api/valhalla.ts"],"version":"5.9.3"}
